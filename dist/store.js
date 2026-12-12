@@ -153,6 +153,10 @@ export class SyncCore {
     scope() {
         return this.scopeOf(this.load());
     }
+    /** Whether a change is still waiting to be accepted: in the saved outbox or not yet saved by this tab. */
+    isPending(id) {
+        return this.pending.some((m) => m.id === id) || this.load().outbox.some((m) => m.id === id);
+    }
     /** Called when this tab drops the changes and session marks of an account no longer shown. */
     onForget() { }
     // -----------------------------------------------------------------------------------------------------------------

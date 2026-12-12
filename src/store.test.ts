@@ -198,6 +198,18 @@ describe("SyncCore", () => {
     );
   });
 
+  it("tells whether a change is still waiting to be accepted", async () => {
+    const worker = server();
+    const book = notebook(worker.fetchImpl);
+    book.set("a", "x");
+    const id = `m-${String(ids)}`;
+    expect(book.isPending(id)).toBe(true);
+    await vi.waitFor(() => {
+      expect(book.isPending(id)).toBe(false);
+    });
+    expect(worker.stores.get("owner")).toEqual({ a: "x" });
+  });
+
   it("sends nothing while the gate is blocked", async () => {
     const worker = server();
     const book = notebook(worker.fetchImpl, {

@@ -43,8 +43,8 @@ const spec: SyncSpec<Notes, SetNote, View> = {
 
 class Notebook extends SyncCore<Notes, SetNote, View> {
   readonly accepted: string[] = [];
-  set(key: string, text: string) {
-    this.add([{ id: this.newId(), key, text }]);
+  set(key: string, text: string, at?: number) {
+    this.add([{ id: this.newId(), key, text, ...(at === undefined ? {} : { at }) }]);
   }
   protected override onAccepted(change: SetNote): void {
     this.accepted.push(change.id);
@@ -434,6 +434,49 @@ describe("SyncCore", () => {
       expect([...sent].sort()).toEqual(queued.map((m) => m.id).sort());
       expect(book.getView()).toEqual({ a: "3", b: "3", c: "1" });
       expect(outbox()).toHaveLength(0);
+    });
+
+    it("combines only changes made on the same day and drops expired ones first", async () => {
+      const worker = server();
+      const { book, outbox } = heldBook(combining, worker.fetchImpl);
+      const day = 24 * 60 * 60 * 1000;
+      const today = Date.now();
+      book.set("first", "kept", today);
+      book.set("a", "expired", today - 31 * day);
+      book.set("a", "old", today - 20 * day);
+      book.set("b", "old", today - 20 * day);
+      book.set("a", "new", today);
+      book.set("b", "new", today);
+      await book.sync();
+      expect(outbox().map((m) => `${m.key}=${m.text}`)).toEqual([
+        "first=kept",
+        "a=old",
+        "b=old",
+        "a=new",
+        "b=new",
+      ]);
+      expect(book.getView()).toEqual({ first: "kept", a: "new", b: "new" });
+    });
+
+    it("gives a combined change that isn't one of the inputs a fresh id and its run's latest time", async () => {
+      const worker = server();
+      const copying: SyncSpec<Notes, SetNote, View> = {
+        ...spec,
+        compactOutbox: (changes) => spec.compact(changes).map((m) => ({ ...m, at: undefined })),
+      };
+      const { book, outbox } = heldBook(copying, worker.fetchImpl);
+      // Times within today (UTC), so the changes are one run and none has expired.
+      const base = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+      // The six changes take the next six ids; combining them must not reuse any of those.
+      const inputIds = new Set(Array.from({ length: 6 }, (_, k) => `m-${String(ids + 1 + k)}`));
+      for (let i = 0; i < 5; i++) book.set("a", String(i), base + i);
+      book.set("a", "5", base + 5);
+      await book.sync();
+      const [head, combined, ...others] = outbox();
+      expect(others).toEqual([]);
+      expect(head).toMatchObject({ text: "0" });
+      expect(combined).toMatchObject({ key: "a", text: "5", at: base + 5 });
+      expect(inputIds.has(combined?.id ?? "")).toBe(false);
     });
 
     it("leaves the outbox as it is when the app supplies no outbox compaction", async () => {

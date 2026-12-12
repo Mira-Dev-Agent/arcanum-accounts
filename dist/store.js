@@ -45,6 +45,7 @@ import { SYNC_SCOPE_HEADER } from "./stateApi.js";
 import { CLIENT_VERSION_HEADER } from "./version.js";
 /** How long one push or pull, body included, may take before it is retried later. */
 export const SYNC_TIMEOUT_MS = 15_000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 /** Outbox length past which unsent changes are combined (`SyncSpec.compactOutbox`). */
 export const OUTBOX_CAP = 100;
 const MIN_RETRY = 2_000;
@@ -57,6 +58,8 @@ const MAX_SWITCHES = 2;
  * mutation id and ignores a repeated one.
  */
 const MAX_CHANGE_AGE = 30 * 24 * 60 * 60 * 1000;
+/** Whether a change is past `MAX_CHANGE_AGE` and is dropped instead of sent. */
+const isExpired = (m, now) => m.at !== undefined && now - m.at > MAX_CHANGE_AGE;
 /** Whether a response means the sign-in session has expired: a redirect (only Access's sign-in) or a 401. */
 export function sessionExpired(response) {
     return (response.type === "opaqueredirect" ||
@@ -204,18 +207,53 @@ export class SyncCore {
         });
     }
     /**
-     * The outbox combined by `SyncSpec.compactOutbox` once it passes the cap. The oldest change stays as it is: a send
-     * may have it in flight (only one tab sends, always the oldest change), and once answered it is removed by its id.
-     * Callers hold the state lock.
+     * The outbox combined by `SyncSpec.compactOutbox` once it passes the cap. Callers hold the state lock.
+     *
+     * - The oldest change stays as it is: a send may have it in flight (only one tab sends, always the oldest change),
+     *   and once answered it is removed by its id.
+     * - Expired changes are dropped first, as a drain would drop them, so none is carried into a combined change.
+     * - Only changes made on the same (UTC) day are combined, so a combined change, which expires 30 days after its
+     *   latest part, sends no part more than a day past that part's own expiry.
+     * - A combined change that isn't one of the input changes gets a fresh id. Another copy of the outbox (a tab that
+     *   inherited session storage) may still send an input change under its own id; the server then skips that id but
+     *   still applies the combined payload, instead of skipping a payload that reused the id with more in it.
      */
     capOutbox(outbox) {
         if (!this.spec.compactOutbox || outbox.length <= this.outboxCap)
             return outbox;
+        const combine = (run) => this.spec.compactOutbox?.(run) ?? [...run];
         const [head, ...rest] = outbox;
-        const timeOf = new Map(rest.map((m) => [m.id, m.at]));
+        const now = Date.now();
+        const runs = [];
+        let run = [];
+        let runDay = null;
+        for (const m of rest) {
+            if (isExpired(m, now)) {
+                console.warn("Sync change expired and dropped", m);
+                continue;
+            }
+            const day = m.at === undefined ? null : Math.floor(m.at / DAY_MS);
+            if (run.length && day !== runDay) {
+                runs.push(run);
+                run = [];
+            }
+            run.push(m);
+            runDay = day;
+        }
+        if (run.length)
+            runs.push(run);
         return [
             head,
-            ...this.spec.compactOutbox(rest).map((m) => (m.at === undefined ? { ...m, at: timeOf.get(m.id) } : m)),
+            ...runs.flatMap((changes) => {
+                const unused = new Set(changes);
+                const latest = changes.reduce((t, m) => (m.at === undefined ? t : Math.max(t ?? 0, m.at)), undefined);
+                return combine(changes).map((m) => {
+                    // An input change returned as it is keeps its id and time; anything else is a new payload.
+                    if (unused.delete(m))
+                        return m;
+                    return { ...m, id: this.newId(), ...(latest === undefined ? {} : { at: latest }) };
+                });
+            }),
         ];
     }
     // -----------------------------------------------------------------------------------------------------------------
@@ -383,8 +421,7 @@ export class SyncCore {
             if (this.gate().isBlocked())
                 return false;
             const sent = head;
-            const expired = sent.at !== undefined && Date.now() - sent.at > MAX_CHANGE_AGE;
-            const result = expired ? "drop" : await this.send(sent);
+            const result = isExpired(sent, Date.now()) ? "drop" : await this.send(sent);
             if (result === "retry")
                 return false;
             // Another account is signed in: its copy (now empty) is synced from the start.

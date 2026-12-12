@@ -32,11 +32,12 @@ export interface SyncSpec<S, M extends Change, V> {
     /** Accepted changes reduced to their combined effect; the id kept for each is the newest contributing change's. */
     compact(acked: readonly M[]): M[];
     /**
-     * Unsent changes reduced to their combined effect, applied to the outbox (all but its oldest change) once it passes
-     * the cap; without it the outbox isn't combined. Sending the result in order must leave the server where sending
-     * the input would. Each result keeps the id of one of its input changes and no two results share one, since the
-     * server applies each id once; a result without `at` takes the time of the input whose id it keeps. Every result must
-     * be a request the state API accepts (within its size limits), or the server would drop it as malformed.
+     * Unsent changes reduced to their combined effect, for the outbox cap; without it the outbox isn't combined. The
+     * store passes runs of changes made on the same day, oldest first. Sending the result in order must leave the
+     * server where sending the input would, and every result must be a request the state API accepts (within its size
+     * limits), or the server would drop it as malformed. A result may be one of the input changes, returned as it is;
+     * the store gives every other result a fresh id and the run's latest time, so ids are never reused for a different
+     * payload.
      */
     compactOutbox?(outbox: readonly M[]): M[];
     /** The view: the server state with the given changes applied, oldest first. Must not change its arguments. */
@@ -166,9 +167,16 @@ export declare class SyncCore<S, M extends Change, V> {
      */
     private savePending;
     /**
-     * The outbox combined by `SyncSpec.compactOutbox` once it passes the cap. The oldest change stays as it is: a send
-     * may have it in flight (only one tab sends, always the oldest change), and once answered it is removed by its id.
-     * Callers hold the state lock.
+     * The outbox combined by `SyncSpec.compactOutbox` once it passes the cap. Callers hold the state lock.
+     *
+     * - The oldest change stays as it is: a send may have it in flight (only one tab sends, always the oldest change),
+     *   and once answered it is removed by its id.
+     * - Expired changes are dropped first, as a drain would drop them, so none is carried into a combined change.
+     * - Only changes made on the same (UTC) day are combined, so a combined change, which expires 30 days after its
+     *   latest part, sends no part more than a day past that part's own expiry.
+     * - A combined change that isn't one of the input changes gets a fresh id. Another copy of the outbox (a tab that
+     *   inherited session storage) may still send an input change under its own id; the server then skips that id but
+     *   still applies the combined payload, instead of skipping a payload that reused the id with more in it.
      */
     private capOutbox;
     private empty;

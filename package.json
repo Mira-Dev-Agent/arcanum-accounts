@@ -1,0 +1,49 @@
+{
+  "name": "arcanum-accounts",
+  "version": "0.1.0",
+  "description": "Shared account behaviour for the Arcanum reader apps: Cloudflare Access token checks, per-account state scopes and client version checks.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "private": true,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    "./access": {
+      "types": "./dist/access.d.ts",
+      "default": "./dist/access.js"
+    },
+    "./scope": {
+      "types": "./dist/scope.d.ts",
+      "default": "./dist/scope.js"
+    },
+    "./version": {
+      "types": "./dist/version.d.ts",
+      "default": "./dist/version.js"
+    },
+    "./state-api": {
+      "types": "./dist/stateApi.d.ts",
+      "default": "./dist/stateApi.js"
+    }
+  },
+  "scripts": {
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.build.json",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "dist:check": "node scripts/dist-check.mjs",
+    "check": "npm run lint && npm run format:check && npm run typecheck && npm run test && npm run dist:check"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.4",
+    "eslint": "^10.13.0",
+    "globals": "^17.15.0",
+    "prettier": "^3.9.10",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.72.0",
+    "vitest": "^5.1.2"
+  }
+}

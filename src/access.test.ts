@@ -1,0 +1,134 @@
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { AccessJwtVerifier, base64UrlEncode, verifyRequest, type AccessJwtConfig } from "./access.js";
+
+const TEAM = "https://team.example.test";
+const AUD = "aud-tag";
+const SERVICE = "agent-tests.access";
+const config: AccessJwtConfig = { teamOrigin: TEAM, audience: AUD, serviceClientIds: [SERVICE] };
+
+let keys: CryptoKeyPair;
+let jwk: JsonWebKey;
+
+beforeAll(async () => {
+  keys = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  );
+  jwk = { ...(await crypto.subtle.exportKey("jwk", keys.publicKey)), kid: "k1" } as JsonWebKey;
+});
+
+const b64 = (value: unknown) => base64UrlEncode(new TextEncoder().encode(JSON.stringify(value)));
+const now = () => Math.floor(Date.now() / 1000);
+const claims = (extra: Record<string, unknown> = {}) => ({
+  iss: TEAM,
+  aud: [AUD],
+  exp: now() + 300,
+  type: "app",
+  email: "Reader@Example.test",
+  ...extra,
+});
+
+async function token(payload: Record<string, unknown>, kid = "k1"): Promise<string> {
+  const head = `${b64({ alg: "RS256", kid })}.${b64(payload)}`;
+  const signature = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    keys.privateKey,
+    new TextEncoder().encode(head),
+  );
+  return `${head}.${base64UrlEncode(new Uint8Array(signature))}`;
+}
+
+const certs = () => vi.fn(() => Promise.resolve(Response.json({ keys: [jwk] })));
+
+describe("AccessJwtVerifier", () => {
+  it("accepts a person, normalizing the email", async () => {
+    const result = await new AccessJwtVerifier(certs()).verify(await token(claims()), config);
+    expect(result).toEqual({ ok: true, identity: { kind: "person", email: "reader@example.test" } });
+  });
+
+  it("accepts only listed service tokens", async () => {
+    const verifier = new AccessJwtVerifier(certs());
+    const service = (id: string) => token(claims({ email: "", common_name: id }));
+    expect(await verifier.verify(await service(SERVICE), config)).toEqual({
+      ok: true,
+      identity: { kind: "service", id: SERVICE },
+    });
+    expect(await verifier.verify(await service("other.access"), config)).toEqual({
+      ok: false,
+      reason: "unauthenticated",
+    });
+  });
+
+  it.each([
+    ["another audience", { aud: ["other"] }],
+    ["another issuer", { iss: "https://evil.example.test" }],
+    ["an expired token", { exp: now() - 600 }],
+    ["a token not yet valid", { nbf: now() + 600 }],
+    ["no type", { type: undefined }],
+    ["an organization token", { type: "org" }],
+    ["no subject", { email: "" }],
+    ["two subjects", { common_name: SERVICE }],
+  ])("refuses %s", async (_name, extra) => {
+    const result = await new AccessJwtVerifier(certs()).verify(await token(claims(extra)), config);
+    expect(result).toEqual({ ok: false, reason: "unauthenticated" });
+  });
+
+  it("refuses a forged signature", async () => {
+    const good = await token(claims());
+    const [head, , signature] = good.split(".");
+    const forged = `${head ?? ""}.${b64(claims({ email: "owner@example.test" }))}.${signature ?? ""}`;
+    expect(await new AccessJwtVerifier(certs()).verify(forged, config)).toEqual({
+      ok: false,
+      reason: "unauthenticated",
+    });
+  });
+
+  it("fetches signing keys without following redirects, treating a redirect as unavailable", async () => {
+    const inits: (RequestInit | undefined)[] = [];
+    const fetchImpl = (_url: RequestInfo | URL, init?: RequestInit) => {
+      inits.push(init);
+      return Promise.resolve(
+        new Response(null, { status: 302, headers: { location: "https://elsewhere.test" } }),
+      );
+    };
+    const result = await new AccessJwtVerifier(fetchImpl).verify(await token(claims()), config);
+    expect(result).toEqual({ ok: false, reason: "unavailable" });
+    expect(inits[0]?.redirect).toBe("manual");
+  });
+
+  it("reports unavailable when the keys can't be fetched", async () => {
+    const verifier = new AccessJwtVerifier(() => Promise.reject(new TypeError("network")));
+    expect(await verifier.verify(await token(claims()), config)).toEqual({
+      ok: false,
+      reason: "unavailable",
+    });
+  });
+
+  it("caches keys between verifications", async () => {
+    const fetchImpl = certs();
+    const verifier = new AccessJwtVerifier(fetchImpl);
+    await verifier.verify(await token(claims()), config);
+    await verifier.verify(await token(claims()), config);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("verifyRequest", () => {
+  it("reads the assertion header, and treats a request without one as unauthenticated", async () => {
+    const verifier = new AccessJwtVerifier(certs());
+    const signed = new Request("https://app.test/", {
+      headers: { "cf-access-jwt-assertion": await token(claims()) },
+    });
+    expect((await verifyRequest(verifier, signed, config)).ok).toBe(true);
+    expect(await verifyRequest(verifier, new Request("https://app.test/"), config)).toEqual({
+      ok: false,
+      reason: "unauthenticated",
+    });
+  });
+});

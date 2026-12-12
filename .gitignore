@@ -1,0 +1,13 @@
+node_modules/
+coverage/
+.dist-check/
+
+# Local secrets and environment (never commit)
+.env
+.env.*
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -115,7 +115,8 @@ export class AccessJwtVerifier {
 
   constructor(
     private readonly fetchImpl: typeof fetch = (input, init) => fetch(input, init),
-    private readonly now: () => number = Date.now,
+    // Read on every call, so a clock replaced after construction (fake timers in tests) is honoured.
+    private readonly now: () => number = () => Date.now(),
   ) {}
 
   private async fetchKeys(team: string): Promise<KeySet> {

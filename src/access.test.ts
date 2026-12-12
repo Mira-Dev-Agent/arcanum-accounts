@@ -132,3 +132,18 @@ describe("verifyRequest", () => {
     });
   });
 });
+
+describe("AccessJwtVerifier clock", () => {
+  it("reads the current time on every check", async () => {
+    const verifier = new AccessJwtVerifier(certs());
+    const issued = await token(claims({ exp: now() + 120 }));
+    expect((await verifier.verify(issued, config)).ok).toBe(true);
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 10 * 60 * 1000);
+    try {
+      expect(await verifier.verify(issued, config)).toEqual({ ok: false, reason: "unauthenticated" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

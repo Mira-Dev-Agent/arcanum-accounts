@@ -89,7 +89,9 @@ export class AccessJwtVerifier {
     keySet = null;
     inFlight = null;
     lastFailure = 0;
-    constructor(fetchImpl = (input, init) => fetch(input, init), now = Date.now) {
+    constructor(fetchImpl = (input, init) => fetch(input, init), 
+    // Read on every call, so a clock replaced after construction (fake timers in tests) is honoured.
+    now = () => Date.now()) {
         this.fetchImpl = fetchImpl;
         this.now = now;
     }

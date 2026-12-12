@@ -1,7 +1,7 @@
 {
   "name": "arcanum-accounts",
-  "version": "0.1.0",
-  "description": "Shared account behaviour for the Arcanum reader apps: Cloudflare Access token checks, per-account state scopes and client version checks.",
+  "version": "0.2.0",
+  "description": "Shared account behaviour for the Arcanum reader apps: Cloudflare Access token checks, per-account state scopes, client version checks and the browser sync store.",
   "type": "module",
   "license": "UNLICENSED",
   "private": true,
@@ -24,6 +24,14 @@
     "./state-api": {
       "types": "./dist/stateApi.d.ts",
       "default": "./dist/stateApi.js"
+    },
+    "./store": {
+      "types": "./dist/store.d.ts",
+      "default": "./dist/store.js"
+    },
+    "./deadline": {
+      "types": "./dist/deadline.d.ts",
+      "default": "./dist/deadline.js"
     }
   },
   "scripts": {

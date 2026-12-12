@@ -44,7 +44,7 @@ const stale = [
 ];
 rmSync(fresh, { recursive: true, force: true });
 if (stale.length) {
-  console.error(`dist is out of date; run npm run build. Differs: ${stale.join(", ")}`);
+  console.error(`dist is out of date; run npm run build:dist. Differs: ${stale.join(", ")}`);
   process.exit(1);
 }
 console.log("dist matches src");

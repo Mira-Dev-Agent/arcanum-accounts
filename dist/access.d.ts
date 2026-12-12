@@ -41,6 +41,8 @@ export declare class AccessJwtVerifier {
     private keySet;
     private inFlight;
     private lastFailure;
+    /** When an unknown key ID last caused a refresh; ordinary cache fills don't count. */
+    private lastUnknownKidRefresh;
     constructor(fetchImpl?: typeof fetch, now?: () => number);
     private fetchKeys;
     /** Starts a refresh, or joins the one already running. */
@@ -48,10 +50,13 @@ export declare class AccessJwtVerifier {
     /**
      * The key for `kid`, or null when a successful refresh with usable keys shows the team doesn't have it.
      * Throws (the caller answers `unavailable`) when no authoritative answer is possible: a refresh failed, is
-     * backing off after a failure, or returned no usable keys.
+     * backing off after a failure, returned no usable keys, or was already spent on an unknown key ID this minute.
      * - A fresh set holding the key answers from the cache.
-     * - A refresh already running is joined, so concurrent requests for a newly rotated key all wait for it.
-     * - Otherwise an unknown key ID refreshes at most once a minute after the last successful refresh.
+     * - A refresh already running for the team is joined, so concurrent requests for a newly rotated key all wait.
+     * - The first unknown key ID refreshes at once, even right after a cache fill, so a key Access starts using just
+     *   after the last fetch is picked up instead of refusing valid sessions. Further unknown key IDs within a minute
+     *   of that refresh answer `unavailable` (retried by the app), never `unauthenticated`, so a burst of forged key
+     *   IDs can't trigger a fetch per request and a real rotation is never mistaken for an expired sign-in.
      */
     private signingKey;
     /** Validates an assertion; succeeds with the token's identity. */

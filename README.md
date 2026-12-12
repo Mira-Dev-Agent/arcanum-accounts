@@ -25,6 +25,6 @@ The package ships built ES modules and type declarations in `dist`, so installin
 
 ```sh
 npm ci
-npm run build   # after changing src
+npm run build:dist   # after changing src
 npm run check   # lint, format, types, tests, and dist up to date
 ```

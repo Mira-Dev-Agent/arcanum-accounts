@@ -147,3 +147,55 @@ describe("AccessJwtVerifier clock", () => {
     }
   });
 });
+
+describe("AccessJwtVerifier key rotation", () => {
+  it("picks up a key Access starts using right after the last fetch, then limits further unknown keys", async () => {
+    let clock = Date.now();
+    const rotated: JsonWebKey = { ...jwk, kid: "k2" } as JsonWebKey;
+    let served = [jwk];
+    const fetchImpl = vi.fn(() => Promise.resolve(Response.json({ keys: served })));
+    const verifier = new AccessJwtVerifier(fetchImpl, () => clock);
+    expect((await verifier.verify(await token(claims()), config)).ok).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    // A second later Access signs with a new key: the first unknown key ID refreshes at once.
+    served = [jwk, rotated];
+    clock += 1000;
+    expect((await verifier.verify(await token(claims(), "k2"), config)).ok).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+    // Another unknown key ID within the minute: retried later, never reported as an expired sign-in.
+    clock += 1000;
+    expect(await verifier.verify(await token(claims(), "k3"), config)).toEqual({
+      ok: false,
+      reason: "unavailable",
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+    // After the minute it refreshes again, and a key the team doesn't have is refused.
+    clock += 60_000;
+    expect(await verifier.verify(await token(claims(), "k3"), config)).toEqual({
+      ok: false,
+      reason: "unauthenticated",
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it("doesn't share a refresh in progress between teams", async () => {
+    const urls: string[] = [];
+    const fetchImpl = (url: RequestInfo | URL) => {
+      urls.push(url instanceof Request ? url.url : url.toString());
+      return Promise.resolve(Response.json({ keys: [jwk] }));
+    };
+    const verifier = new AccessJwtVerifier(fetchImpl);
+    const other = { ...config, teamOrigin: "https://other.example.test" };
+    await Promise.all([
+      verifier.verify(await token(claims()), config),
+      verifier.verify(await token(claims({ iss: other.teamOrigin })), other),
+    ]);
+    expect(urls.sort()).toEqual([
+      "https://other.example.test/cdn-cgi/access/certs",
+      "https://team.example.test/cdn-cgi/access/certs",
+    ]);
+  });
+});

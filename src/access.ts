@@ -12,10 +12,11 @@
  *   only requires a well-formed, current application token for this application.
  * Any malformed value, including `null` where a number or string belongs, fails validation.
  *
- * Signing keys are cached per verifier for an hour. Refreshes are coalesced (concurrent callers share one
- * fetch), time-bounded, and rate-limited: an unknown key ID triggers at most one refresh a minute, and after
- * a failed fetch no new fetch starts for 10 seconds. A token is reported invalid for an unknown key only after
- * a successful refresh with usable keys; a failed, backed-off or empty refresh reports `unavailable`.
+ * Signing keys are cached per verifier for an hour. Refreshes are coalesced (concurrent callers for the same team
+ * share one fetch), time-bounded, and rate-limited: an unknown key ID triggers at most one refresh a minute, and
+ * after a failed fetch no new fetch starts for 10 seconds. A token is reported invalid for an unknown key only
+ * after a refresh it triggered found usable keys without it; a failed, backed-off, rate-limited or empty refresh
+ * reports `unavailable`.
  *
  * `checkClaims` holds the claim rules, for code that verifies signatures itself.
  *
@@ -110,8 +111,10 @@ export const normalizeOrigin = (origin: string): string => origin.trim().replace
 
 export class AccessJwtVerifier {
   private keySet: KeySet | null = null;
-  private inFlight: Promise<KeySet> | null = null;
+  private inFlight: { team: string; keys: Promise<KeySet> } | null = null;
   private lastFailure = 0;
+  /** When an unknown key ID last caused a refresh; ordinary cache fills don't count. */
+  private lastUnknownKidRefresh = 0;
 
   constructor(
     private readonly fetchImpl: typeof fetch = (input, init) => fetch(input, init),
@@ -154,8 +157,8 @@ export class AccessJwtVerifier {
 
   /** Starts a refresh, or joins the one already running. */
   private refresh(team: string): Promise<KeySet> {
-    if (this.inFlight) return this.inFlight;
-    this.inFlight = this.fetchKeys(team)
+    if (this.inFlight?.team === team) return this.inFlight.keys;
+    const keys = this.fetchKeys(team)
       .then((set) => {
         this.keySet = set;
         return set;
@@ -165,27 +168,33 @@ export class AccessJwtVerifier {
         throw error;
       })
       .finally(() => {
-        this.inFlight = null;
+        if (this.inFlight?.keys === keys) this.inFlight = null;
       });
-    return this.inFlight;
+    this.inFlight = { team, keys };
+    return keys;
   }
 
   /**
    * The key for `kid`, or null when a successful refresh with usable keys shows the team doesn't have it.
    * Throws (the caller answers `unavailable`) when no authoritative answer is possible: a refresh failed, is
-   * backing off after a failure, or returned no usable keys.
+   * backing off after a failure, returned no usable keys, or was already spent on an unknown key ID this minute.
    * - A fresh set holding the key answers from the cache.
-   * - A refresh already running is joined, so concurrent requests for a newly rotated key all wait for it.
-   * - Otherwise an unknown key ID refreshes at most once a minute after the last successful refresh.
+   * - A refresh already running for the team is joined, so concurrent requests for a newly rotated key all wait.
+   * - The first unknown key ID refreshes at once, even right after a cache fill, so a key Access starts using just
+   *   after the last fetch is picked up instead of refusing valid sessions. Further unknown key IDs within a minute
+   *   of that refresh answer `unavailable` (retried by the app), never `unauthenticated`, so a burst of forged key
+   *   IDs can't trigger a fetch per request and a real rotation is never mistaken for an expired sign-in.
    */
   private async signingKey(team: string, kid: string): Promise<CryptoKey | null> {
     const cached = this.keySet?.team === team ? this.keySet : null;
     const fresh = cached !== null && this.now() - cached.fetchedAt < KEY_TTL_MS;
     if (fresh && cached.keys.has(kid)) return cached.keys.get(kid) ?? null;
-    if (this.inFlight) return (await this.inFlight).keys.get(kid) ?? null;
-    if (fresh && this.now() - cached.fetchedAt < UNKNOWN_KID_REFRESH_MS) return null;
+    if (this.inFlight?.team === team) return (await this.inFlight.keys).keys.get(kid) ?? null;
+    if (fresh && this.now() - this.lastUnknownKidRefresh < UNKNOWN_KID_REFRESH_MS)
+      throw new Error("Access certs: unknown key ID shortly after a refresh");
     if (this.now() - this.lastFailure < FAILURE_BACKOFF_MS)
       throw new Error("Access certs: backing off after a failed fetch");
+    if (fresh) this.lastUnknownKidRefresh = this.now();
     return (await this.refresh(team)).keys.get(kid) ?? null;
   }
 

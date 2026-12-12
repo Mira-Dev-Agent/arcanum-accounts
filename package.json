@@ -27,13 +27,14 @@
     }
   },
   "scripts": {
-    "build": "node scripts/clean.mjs && tsc -p tsconfig.build.json",
+    "build:dist": "node scripts/clean.mjs && tsc -p tsconfig.build.json",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "dist:check": "node scripts/dist-check.mjs",
+    "//": "No script is named build or prepare: npm would then install dev dependencies on every git install, though dist is committed.",
     "check": "npm run lint && npm run format:check && npm run typecheck && npm run test && npm run dist:check"
   },
   "devDependencies": {

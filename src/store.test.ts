@@ -366,4 +366,117 @@ describe("SyncCore", () => {
     });
     expect(bodies[0]).toEqual(bodies[1]);
   });
+
+  describe("outbox cap", () => {
+    // Notes keep only their latest text, so the unsent changes combine like the accepted ones.
+    const combining: SyncSpec<Notes, SetNote, View> = {
+      ...spec,
+      compactOutbox: (outbox) => spec.compact(outbox),
+    };
+    function heldBook(withSpec: SyncSpec<Notes, SetNote, View>, fetchImpl: typeof fetch) {
+      const gate = { blocked: true, listeners: new Set<() => void>() };
+      const storage = memoryStorage();
+      const book = new Notebook(withSpec, {
+        fetch: fetchImpl,
+        storage,
+        newId: () => `m-${String(++ids)}`,
+        withLock: (_name, task) => task(),
+        onUpdateRequired: () => undefined,
+        outboxCap: 3,
+        gate: () => ({
+          ready: () => Promise.resolve(),
+          isBlocked: () => gate.blocked,
+          subscribe: (listener) => {
+            gate.listeners.add(listener);
+            return () => gate.listeners.delete(listener);
+          },
+          stamp: () => 0,
+          reportDenied: () => undefined,
+          confirmAuthorised: () => undefined,
+        }),
+      });
+      const outbox = () =>
+        (JSON.parse(storage.data.get("test:sync") ?? "{}") as { outbox: SetNote[] }).outbox;
+      return { book, gate, outbox };
+    }
+
+    it("combines unsent changes past the cap, keeps the oldest as it is, and sends the combined result", async () => {
+      const worker = server();
+      const sent = new Set<string>();
+      const { book, gate, outbox } = heldBook(combining, (input, init) => {
+        if (init?.method === "PUT")
+          sent.add(
+            (JSON.parse(typeof init.body === "string" ? init.body : "{}") as { mutationId: string })
+              .mutationId,
+          );
+        return worker.fetchImpl(input, init);
+      });
+      const edits: [string, string][] = [
+        ["a", "1"],
+        ["b", "1"],
+        ["a", "2"],
+        ["b", "2"],
+        ["c", "1"],
+        ["a", "3"],
+        ["b", "3"],
+      ];
+      for (const [key, text] of edits) book.set(key, text);
+      await book.sync();
+      const queued = outbox();
+      expect(queued[0]).toMatchObject({ key: "a", text: "1" });
+      expect(queued.length).toBeLessThanOrEqual(4);
+      expect(new Set(queued.map((m) => m.id)).size).toBe(queued.length);
+      expect(queued.every((m) => typeof m.at === "number")).toBe(true);
+      expect(book.getView()).toEqual({ a: "3", b: "3", c: "1" });
+      gate.blocked = false;
+      await book.sync();
+      // The first send also adopts the account for this browser and is resent once under it, so changes are counted by id.
+      expect([...sent].sort()).toEqual(queued.map((m) => m.id).sort());
+      expect(book.getView()).toEqual({ a: "3", b: "3", c: "1" });
+      expect(outbox()).toHaveLength(0);
+    });
+
+    it("leaves the outbox as it is when the app supplies no outbox compaction", async () => {
+      const worker = server();
+      const { book, outbox } = heldBook(spec, worker.fetchImpl);
+      for (let i = 0; i < 6; i++) book.set("a", String(i));
+      await book.sync();
+      expect(outbox()).toHaveLength(6);
+    });
+
+    it("never combines the change a send has in flight", async () => {
+      const worker = server();
+      let release: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let first = true;
+      const slowFirstPut: typeof fetch = async (input, init) => {
+        if (init?.method === "PUT" && first) {
+          first = false;
+          await held;
+        }
+        return worker.fetchImpl(input, init);
+      };
+      const { book, gate, outbox } = heldBook(combining, slowFirstPut);
+      book.set("a", "1");
+      await book.sync();
+      gate.blocked = false;
+      const sending = book.sync();
+      await vi.waitFor(() => {
+        expect(first).toBe(false);
+      });
+      // Further edits of the same note arrive while its first change is being sent, and pass the cap.
+      for (let i = 2; i <= 6; i++) book.set("a", String(i));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(outbox()[0]).toMatchObject({ key: "a", text: "1" });
+      release();
+      await sending;
+      await book.sync();
+      expect(outbox()).toHaveLength(0);
+      expect(book.getView()).toEqual({ a: "6" });
+      const puts = worker.requests.filter((r) => r.method === "PUT");
+      expect(puts.length).toBeLessThanOrEqual(3);
+    });
+  });
 });

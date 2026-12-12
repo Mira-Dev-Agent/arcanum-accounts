@@ -31,6 +31,14 @@ export interface SyncSpec<S, M extends Change, V> {
     };
     /** Accepted changes reduced to their combined effect; the id kept for each is the newest contributing change's. */
     compact(acked: readonly M[]): M[];
+    /**
+     * Unsent changes reduced to their combined effect, applied to the outbox (all but its oldest change) once it passes
+     * the cap; without it the outbox isn't combined. Sending the result in order must leave the server where sending
+     * the input would. Each result keeps the id of one of its input changes and no two results share one, since the
+     * server applies each id once; a result without `at` takes the time of the input whose id it keeps. Every result must
+     * be a request the state API accepts (within its size limits), or the server would drop it as malformed.
+     */
+    compactOutbox?(outbox: readonly M[]): M[];
     /** The view: the server state with the given changes applied, oldest first. Must not change its arguments. */
     view(state: S, changes: readonly M[]): V;
     /** The account a saved copy without a `scope` field belongs to (copies saved before accounts were named). */
@@ -67,6 +75,8 @@ export interface SyncOptions {
     withLock?: <T>(name: string, task: () => Promise<T>) => Promise<T>;
     /** Deadline for each push and pull; `SYNC_TIMEOUT_MS` by default. */
     timeoutMs?: number;
+    /** Outbox length past which `SyncSpec.compactOutbox` combines it; `OUTBOX_CAP` by default. */
+    outboxCap?: number;
     /** Called when the Worker refuses this app version as too old (426), once no change exists only in this page. */
     onUpdateRequired: () => void;
     /** Classifies refusals; by default a redirect or 401 is an expired session and nothing else is a refusal. */
@@ -77,6 +87,8 @@ export interface SyncOptions {
 }
 /** How long one push or pull, body included, may take before it is retried later. */
 export declare const SYNC_TIMEOUT_MS = 15000;
+/** Outbox length past which unsent changes are combined (`SyncSpec.compactOutbox`). */
+export declare const OUTBOX_CAP = 100;
 /** The saved copy: the account it belongs to, the last server state, accepted changes and the outbox. */
 export interface SavedState<S, M> {
     v: 1;
@@ -126,6 +138,7 @@ export declare class SyncCore<S, M extends Change, V> {
     protected readonly newId: () => string;
     private readonly withLock;
     private readonly timeoutMs;
+    private readonly outboxCap;
     private readonly refusalOf;
     private readonly gate;
     private readonly connection;
@@ -152,6 +165,12 @@ export declare class SyncCore<S, M extends Change, V> {
      * and ahead of any changes made since, for the next attempt.
      */
     private savePending;
+    /**
+     * The outbox combined by `SyncSpec.compactOutbox` once it passes the cap. The oldest change stays as it is: a send
+     * may have it in flight (only one tab sends, always the oldest change), and once answered it is removed by its id.
+     * Callers hold the state lock.
+     */
+    private capOutbox;
     private empty;
     /** The account a saved copy belongs to: absent means the legacy account (if any), null means not known yet. */
     private scopeOf;

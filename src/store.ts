@@ -17,7 +17,9 @@
  * lock. A second lock lets only one tab send at a time, always the oldest change first. If a new change can't be saved
  * (storage full or blocked), it stays in this tab's pending list, which the view already shows, and every later save,
  * sync, retry or wake tries again; it is sent once it is saved. Accepted changes are compacted (`SyncSpec.compact`),
- * so the list stays bounded. A change the server rejects as malformed (400, 413, 422) is dropped; any other failure
+ * so the list stays bounded. The outbox grows only while nothing can be sent (offline, an expired sign-in, a closed
+ * gate); an app that supplies `SyncSpec.compactOutbox` has it combined whenever it passes `OUTBOX_CAP`, leaving the
+ * oldest change (the one a send may have in flight) untouched. A change the server rejects as malformed (400, 413, 422) is dropped; any other failure
  * leaves it queued and retries with a growing delay. Once the outbox is empty the store fetches the server state,
  * which also brings in other devices' changes.
  *
@@ -73,6 +75,14 @@ export interface SyncSpec<S, M extends Change, V> {
   request(change: M): { method: string; path: string; body: unknown };
   /** Accepted changes reduced to their combined effect; the id kept for each is the newest contributing change's. */
   compact(acked: readonly M[]): M[];
+  /**
+   * Unsent changes reduced to their combined effect, applied to the outbox (all but its oldest change) once it passes
+   * the cap; without it the outbox isn't combined. Sending the result in order must leave the server where sending
+   * the input would. Each result keeps the id of one of its input changes and no two results share one, since the
+   * server applies each id once; a result without `at` takes the time of the input whose id it keeps. Every result must
+   * be a request the state API accepts (within its size limits), or the server would drop it as malformed.
+   */
+  compactOutbox?(outbox: readonly M[]): M[];
   /** The view: the server state with the given changes applied, oldest first. Must not change its arguments. */
   view(state: S, changes: readonly M[]): V;
   /** The account a saved copy without a `scope` field belongs to (copies saved before accounts were named). */
@@ -113,6 +123,8 @@ export interface SyncOptions {
   withLock?: <T>(name: string, task: () => Promise<T>) => Promise<T>;
   /** Deadline for each push and pull; `SYNC_TIMEOUT_MS` by default. */
   timeoutMs?: number;
+  /** Outbox length past which `SyncSpec.compactOutbox` combines it; `OUTBOX_CAP` by default. */
+  outboxCap?: number;
   /** Called when the Worker refuses this app version as too old (426), once no change exists only in this page. */
   onUpdateRequired: () => void;
   /** Classifies refusals; by default a redirect or 401 is an expired session and nothing else is a refusal. */
@@ -124,6 +136,8 @@ export interface SyncOptions {
 
 /** How long one push or pull, body included, may take before it is retried later. */
 export const SYNC_TIMEOUT_MS = 15_000;
+/** Outbox length past which unsent changes are combined (`SyncSpec.compactOutbox`). */
+export const OUTBOX_CAP = 100;
 const MIN_RETRY = 2_000;
 const MAX_RETRY = 60_000;
 /** Account switches allowed in one drain. */
@@ -229,6 +243,7 @@ export class SyncCore<S, M extends Change, V> {
   protected readonly newId: () => string;
   private readonly withLock: <T>(name: string, task: () => Promise<T>) => Promise<T>;
   private readonly timeoutMs: number;
+  private readonly outboxCap: number;
   private readonly refusalOf: (response: Response) => Promise<Refusal>;
   private readonly gate: () => SyncGate;
   private readonly connection: SyncConnection;
@@ -240,6 +255,7 @@ export class SyncCore<S, M extends Change, V> {
     options: SyncOptions,
   ) {
     this.timeoutMs = options.timeoutMs ?? SYNC_TIMEOUT_MS;
+    this.outboxCap = options.outboxCap ?? OUTBOX_CAP;
     this.fetchImpl = options.fetch ?? ((...args) => fetch(...args));
     this.onUpdateRequired = options.onUpdateRequired;
     this.storage = options.storage === undefined ? defaultStorage() : options.storage;
@@ -308,6 +324,7 @@ export class SyncCore<S, M extends Change, V> {
         if (
           !this.write((saved) => {
             saved.outbox.push(...batch);
+            saved.outbox = this.capOutbox(saved.outbox);
           })
         ) {
           this.pending = [...batch, ...this.pending];
@@ -316,6 +333,21 @@ export class SyncCore<S, M extends Change, V> {
       }
       return Promise.resolve();
     });
+  }
+
+  /**
+   * The outbox combined by `SyncSpec.compactOutbox` once it passes the cap. The oldest change stays as it is: a send
+   * may have it in flight (only one tab sends, always the oldest change), and once answered it is removed by its id.
+   * Callers hold the state lock.
+   */
+  private capOutbox(outbox: M[]): M[] {
+    if (!this.spec.compactOutbox || outbox.length <= this.outboxCap) return outbox;
+    const [head, ...rest] = outbox as [M, ...M[]];
+    const timeOf = new Map(rest.map((m) => [m.id, m.at]));
+    return [
+      head,
+      ...this.spec.compactOutbox(rest).map((m) => (m.at === undefined ? { ...m, at: timeOf.get(m.id) } : m)),
+    ];
   }
 
   // -----------------------------------------------------------------------------------------------------------------

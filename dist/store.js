@@ -162,11 +162,6 @@ export class SyncCore {
     isPending(id) {
         return this.pending.some((m) => m.id === id) || this.load().outbox.some((m) => m.id === id);
     }
-    /** Called in the tab that sent a change, once the server accepted it and the outbox records that. */
-    onAccepted(change) {
-        // Nothing by default; subclasses act on accepted changes.
-        void change;
-    }
     /** Called when this tab drops the changes and session marks of an account no longer shown. */
     onForget() { }
     // -----------------------------------------------------------------------------------------------------------------
@@ -384,7 +379,7 @@ export class SyncCore {
             if (!recorded)
                 return false;
             if (result === "ok")
-                this.onAccepted(sent);
+                this.onAccepted?.(sent);
         }
         // Accepted changes recorded before this request are in the state it returns.
         const included = new Set(this.load().acked.map((m) => m.id));

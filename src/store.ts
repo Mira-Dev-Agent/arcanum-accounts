@@ -277,10 +277,7 @@ export class SyncCore<S, M extends Change, V> {
   }
 
   /** Called in the tab that sent a change, once the server accepted it and the outbox records that. */
-  protected onAccepted(change: M): void {
-    // Nothing by default; subclasses act on accepted changes.
-    void change;
-  }
+  protected onAccepted?(change: M): void;
 
   /** Called when this tab drops the changes and session marks of an account no longer shown. */
   protected onForget(): void {}
@@ -489,7 +486,7 @@ export class SyncCore<S, M extends Change, V> {
       });
       // The change stays queued; resending it later is harmless because the server applies each id once.
       if (!recorded) return false;
-      if (result === "ok") this.onAccepted(sent);
+      if (result === "ok") this.onAccepted?.(sent);
     }
     // Accepted changes recorded before this request are in the state it returns.
     const included = new Set(this.load().acked.map((m) => m.id));

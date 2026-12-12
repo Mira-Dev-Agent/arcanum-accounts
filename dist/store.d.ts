@@ -142,7 +142,7 @@ export declare class SyncCore<S, M extends Change, V> {
      */
     isPending(id: string): boolean;
     /** Called in the tab that sent a change, once the server accepted it and the outbox records that. */
-    protected onAccepted(change: M): void;
+    protected onAccepted?(change: M): void;
     /** Called when this tab drops the changes and session marks of an account no longer shown. */
     protected onForget(): void;
     /** Shows changes at once, then saves them to the shared outbox under the state lock and syncs. */

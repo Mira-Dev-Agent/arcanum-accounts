@@ -73,7 +73,7 @@ export interface SyncSpec<S, M extends Change, V> {
   request(change: M): { method: string; path: string; body: unknown };
   /** Accepted changes reduced to their combined effect; the id kept for each is the newest contributing change's. */
   compact(acked: readonly M[]): M[];
-  /** The view: the server state with the given changes applied, oldest first. */
+  /** The view: the server state with the given changes applied, oldest first. Must not change its arguments. */
   view(state: S, changes: readonly M[]): V;
   /** The account a saved copy without a `scope` field belongs to (copies saved before accounts were named). */
   legacyScope?: string;
@@ -207,6 +207,8 @@ export class SyncCore<S, M extends Change, V> {
   private requestsWhileBusy = 0;
   private retryDelay = MIN_RETRY;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Set by `start`'s cleanup: a request still in flight then schedules no further retry. */
+  private stopped = false;
   /** The state when there is no shared storage. */
   private memory: SavedState<S, M>;
   /**
@@ -374,7 +376,7 @@ export class SyncCore<S, M extends Change, V> {
         console.warn("Couldn't save the synced state");
         return false;
       }
-    } else this.memory = saved;
+    } else this.memory = structuredClone(saved);
     this.refresh(saved);
     return true;
   }
@@ -635,6 +637,7 @@ export class SyncCore<S, M extends Change, V> {
 
   private scheduleRetry(): void {
     this.clearRetry();
+    if (this.stopped) return;
     this.retryTimer = setTimeout(() => void this.sync(), this.retryDelay);
     this.retryDelay = Math.min(this.retryDelay * 2, MAX_RETRY);
   }
@@ -658,6 +661,7 @@ export class SyncCore<S, M extends Change, V> {
    * tabs make to the saved state.
    */
   start(): () => void {
+    this.stopped = false;
     const wake = () => {
       if (document.visibilityState === "visible") {
         this.retryDelay = MIN_RETRY;
@@ -688,6 +692,7 @@ export class SyncCore<S, M extends Change, V> {
       removeEventListener("online", wake);
       removeEventListener("storage", onStorage);
       unsubscribe();
+      this.stopped = true;
       this.clearRetry();
     };
   }

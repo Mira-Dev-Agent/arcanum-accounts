@@ -31,7 +31,7 @@ export interface SyncSpec<S, M extends Change, V> {
     };
     /** Accepted changes reduced to their combined effect; the id kept for each is the newest contributing change's. */
     compact(acked: readonly M[]): M[];
-    /** The view: the server state with the given changes applied, oldest first. */
+    /** The view: the server state with the given changes applied, oldest first. Must not change its arguments. */
     view(state: S, changes: readonly M[]): V;
     /** The account a saved copy without a `scope` field belongs to (copies saved before accounts were named). */
     legacyScope?: string;
@@ -104,6 +104,8 @@ export declare class SyncCore<S, M extends Change, V> {
     private requestsWhileBusy;
     private retryDelay;
     private retryTimer;
+    /** Set by `start`'s cleanup: a request still in flight then schedules no further retry. */
+    private stopped;
     /** The state when there is no shared storage. */
     private memory;
     /**

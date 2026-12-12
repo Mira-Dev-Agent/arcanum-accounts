@@ -242,4 +242,119 @@ describe("SyncCore", () => {
     expect(book.hasUnsaved()).toBe(true);
     expect(update).not.toHaveBeenCalled();
   });
+
+  it("schedules no retry once stopped, even for a request that fails after cleanup", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("document", {
+      visibilityState: "visible",
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    });
+    vi.stubGlobal("addEventListener", () => undefined);
+    vi.stubGlobal("removeEventListener", () => undefined);
+    try {
+      let release: (r: Response) => void = () => undefined;
+      let calls = 0;
+      const fetchImpl: typeof fetch = () => {
+        calls++;
+        return new Promise<Response>((resolve) => {
+          release = resolve;
+        });
+      };
+      const book = notebook(fetchImpl);
+      const stop = book.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toBe(1);
+      stop();
+      release(new Response(null, { status: 503 }));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(calls).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a change that couldn't be saved and saves it on the next attempt", async () => {
+    const worker = server();
+    const storage = memoryStorage();
+    let full = true;
+    const flaky = {
+      getItem: storage.getItem,
+      setItem: (k: string, v: string) => {
+        if (full) throw new Error("quota");
+        storage.setItem(k, v);
+      },
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const book = notebook(worker.fetchImpl, {}, flaky as ReturnType<typeof memoryStorage>);
+    book.set("a", "kept");
+    await vi.waitFor(() => {
+      expect(warn).toHaveBeenCalled();
+    });
+    expect(book.hasUnsaved()).toBe(true);
+    expect(book.getView()).toEqual({ a: "kept" });
+    full = false;
+    await book.sync();
+    await vi.waitFor(() => {
+      expect(worker.stores.get("owner")).toEqual({ a: "kept" });
+    });
+    expect(book.hasUnsaved()).toBe(false);
+    warn.mockRestore();
+  });
+
+  it("drops changes older than 30 days instead of sending them, and ignores a malformed saved copy", async () => {
+    const worker = server();
+    const storage = memoryStorage();
+    const old = { id: "m-old", at: Date.now() - 31 * 24 * 60 * 60 * 1000, key: "a", text: "stale" };
+    storage.setItem(
+      "test:sync",
+      JSON.stringify({ v: 1, scope: "owner", snapshot: { notes: {} }, acked: [], outbox: [old] }),
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const book = notebook(worker.fetchImpl, {}, storage);
+    await book.sync();
+    warn.mockRestore();
+    expect(worker.requests.map((r) => r.method)).toEqual(["GET"]);
+    expect(book.getView()).toEqual({});
+    storage.setItem(
+      "test:sync",
+      JSON.stringify({ v: 1, scope: "owner", snapshot: { notes: {} }, acked: [], outbox: [{ id: 1 }] }),
+    );
+    const broken = notebook(worker.fetchImpl, {}, storage);
+    expect(broken.scope()).toBeNull();
+  });
+
+  it("resends a timed-out push with its original mutation id", async () => {
+    const bodies: unknown[] = [];
+    let first = true;
+    const fetchImpl: typeof fetch = (_input, init) => {
+      if (init?.method === "PUT") bodies.push(JSON.parse(typeof init.body === "string" ? init.body : "{}"));
+      if (first && init?.method === "PUT") {
+        first = false;
+        return new Promise<Response>(() => undefined);
+      }
+      const headers = { "x-sync-scope": "owner" };
+      return Promise.resolve(
+        init?.method === "PUT"
+          ? new Response(null, { status: 204, headers })
+          : Response.json({ notes: {} }, { headers }),
+      );
+    };
+    const storage = memoryStorage();
+    storage.setItem(
+      "test:sync",
+      JSON.stringify({ v: 1, scope: "owner", snapshot: { notes: {} }, acked: [], outbox: [] }),
+    );
+    const book = notebook(fetchImpl, { timeoutMs: 20 }, storage);
+    book.set("a", "x");
+    await vi.waitFor(() => {
+      expect(bodies.length).toBeGreaterThanOrEqual(1);
+    });
+    await book.sync();
+    await vi.waitFor(() => {
+      expect(bodies).toHaveLength(2);
+    });
+    expect(bodies[0]).toEqual(bodies[1]);
+  });
 });

@@ -101,6 +101,8 @@ export class SyncCore {
     requestsWhileBusy = 0;
     retryDelay = MIN_RETRY;
     retryTimer = null;
+    /** Set by `start`'s cleanup: a request still in flight then schedules no further retry. */
+    stopped = false;
     /** The state when there is no shared storage. */
     memory;
     /**
@@ -263,7 +265,7 @@ export class SyncCore {
             }
         }
         else
-            this.memory = saved;
+            this.memory = structuredClone(saved);
         this.refresh(saved);
         return true;
     }
@@ -542,6 +544,8 @@ export class SyncCore {
     }
     scheduleRetry() {
         this.clearRetry();
+        if (this.stopped)
+            return;
         this.retryTimer = setTimeout(() => void this.sync(), this.retryDelay);
         this.retryDelay = Math.min(this.retryDelay * 2, MAX_RETRY);
     }
@@ -563,6 +567,7 @@ export class SyncCore {
      * tabs make to the saved state.
      */
     start() {
+        this.stopped = false;
         const wake = () => {
             if (document.visibilityState === "visible") {
                 this.retryDelay = MIN_RETRY;
@@ -594,6 +599,7 @@ export class SyncCore {
             removeEventListener("online", wake);
             removeEventListener("storage", onStorage);
             unsubscribe();
+            this.stopped = true;
             this.clearRetry();
         };
     }

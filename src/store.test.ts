@@ -42,8 +42,12 @@ const spec: SyncSpec<Notes, SetNote, View> = {
 };
 
 class Notebook extends SyncCore<Notes, SetNote, View> {
+  readonly accepted: string[] = [];
   set(key: string, text: string) {
     this.add([{ id: this.newId(), key, text }]);
+  }
+  protected override onAccepted(change: SetNote): void {
+    this.accepted.push(change.id);
   }
 }
 
@@ -177,6 +181,7 @@ describe("SyncCore", () => {
       { connection: { report, authenticated: () => undefined, isNetworkFailure: () => false } },
       storage,
     );
+    const acceptedBefore = book.accepted.length;
     worker.state.answer = (path) =>
       path.endsWith("/bad")
         ? new Response(null, { status: 422, headers: { "x-sync-scope": "owner" } })
@@ -186,6 +191,8 @@ describe("SyncCore", () => {
     await vi.waitFor(() => {
       expect(book.getView()).toEqual({});
     });
+    // A dropped change is not reported as accepted.
+    expect(book.accepted).toHaveLength(acceptedBefore);
     warn.mockRestore();
     worker.state.answer = () =>
       new Response(null, { status: 302, headers: { location: "https://team.example/login" } });
@@ -208,6 +215,7 @@ describe("SyncCore", () => {
       expect(book.isPending(id)).toBe(false);
     });
     expect(worker.stores.get("owner")).toEqual({ a: "x" });
+    expect(book.accepted).toContain(id);
   });
 
   it("sends nothing while the gate is blocked", async () => {
@@ -293,6 +301,7 @@ describe("SyncCore", () => {
       expect(warn).toHaveBeenCalled();
     });
     expect(book.hasUnsaved()).toBe(true);
+    expect(book.isPending(`m-${String(ids)}`)).toBe(true);
     expect(book.getView()).toEqual({ a: "kept" });
     full = false;
     await book.sync();

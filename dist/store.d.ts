@@ -136,8 +136,13 @@ export declare class SyncCore<S, M extends Change, V> {
     getView: () => V;
     /** The account the saved copy belongs to: null while it isn't known yet. */
     scope(): string | null;
-    /** Whether a change is still waiting to be accepted: in the saved outbox or not yet saved by this tab. */
+    /**
+     * Whether a change is still waiting to be sent: in the saved outbox or not yet saved by this tab. False also once
+     * it was dropped (rejected or expired); `onAccepted` reports acceptance.
+     */
     isPending(id: string): boolean;
+    /** Called in the tab that sent a change, once the server accepted it and the outbox records that. */
+    protected onAccepted(change: M): void;
     /** Called when this tab drops the changes and session marks of an account no longer shown. */
     protected onForget(): void;
     /** Shows changes at once, then saves them to the shared outbox under the state lock and syncs. */

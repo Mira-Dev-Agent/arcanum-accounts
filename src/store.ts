@@ -268,9 +268,18 @@ export class SyncCore<S, M extends Change, V> {
     return this.scopeOf(this.load());
   }
 
-  /** Whether a change is still waiting to be accepted: in the saved outbox or not yet saved by this tab. */
+  /**
+   * Whether a change is still waiting to be sent: in the saved outbox or not yet saved by this tab. False also once
+   * it was dropped (rejected or expired); `onAccepted` reports acceptance.
+   */
   isPending(id: string): boolean {
     return this.pending.some((m) => m.id === id) || this.load().outbox.some((m) => m.id === id);
+  }
+
+  /** Called in the tab that sent a change, once the server accepted it and the outbox records that. */
+  protected onAccepted(change: M): void {
+    // Nothing by default; subclasses act on accepted changes.
+    void change;
   }
 
   /** Called when this tab drops the changes and session marks of an account no longer shown. */
@@ -480,6 +489,7 @@ export class SyncCore<S, M extends Change, V> {
       });
       // The change stays queued; resending it later is harmless because the server applies each id once.
       if (!recorded) return false;
+      if (result === "ok") this.onAccepted(sent);
     }
     // Accepted changes recorded before this request are in the state it returns.
     const included = new Set(this.load().acked.map((m) => m.id));

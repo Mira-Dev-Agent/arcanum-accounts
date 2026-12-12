@@ -182,20 +182,27 @@ describe("AccessJwtVerifier key rotation", () => {
   });
 
   it("doesn't share a refresh in progress between teams", async () => {
+    const other = { ...config, teamOrigin: "https://other.example.test" };
+    const [forTeam, forOther] = [await token(claims()), await token(claims({ iss: other.teamOrigin }))];
     const urls: string[] = [];
-    const fetchImpl = (url: RequestInfo | URL) => {
-      urls.push(url instanceof Request ? url.url : url.toString());
-      return Promise.resolve(Response.json({ keys: [jwk] }));
+    // Team A's fetch stays open until team B's starts, so B can only finish by fetching its own keys.
+    let releaseTeam: () => void = () => undefined;
+    const teamHeld = new Promise<void>((resolve) => {
+      releaseTeam = resolve;
+    });
+    const fetchImpl = async (url: RequestInfo | URL) => {
+      const href = url instanceof Request ? url.url : url.toString();
+      urls.push(href);
+      if (href.startsWith(TEAM)) await teamHeld;
+      else releaseTeam();
+      return Response.json({ keys: [jwk] });
     };
     const verifier = new AccessJwtVerifier(fetchImpl);
-    const other = { ...config, teamOrigin: "https://other.example.test" };
-    await Promise.all([
-      verifier.verify(await token(claims()), config),
-      verifier.verify(await token(claims({ iss: other.teamOrigin })), other),
-    ]);
-    expect(urls.sort()).toEqual([
-      "https://other.example.test/cdn-cgi/access/certs",
+    const results = await Promise.all([verifier.verify(forTeam, config), verifier.verify(forOther, other)]);
+    expect(results.map((r) => r.ok)).toEqual([true, true]);
+    expect(urls).toEqual([
       "https://team.example.test/cdn-cgi/access/certs",
+      "https://other.example.test/cdn-cgi/access/certs",
     ]);
   });
 });

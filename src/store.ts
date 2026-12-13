@@ -546,7 +546,8 @@ export class SyncCore<S, M extends Change, V> {
    * One sync. An automatic one (after a change, a retry, a wake-up or a follow-up) checks, after waiting for the gate
    * and again once it holds the send lock, that `start`'s cleanup hasn't run; a sync the app asked for runs regardless.
    * Entering `drain` is the cancellation point: a drain already sending finishes its remaining requests and the pull
-   * even if cleanup runs meanwhile. Those requests only send changes already queued, which the next start would send.
+   * even if cleanup runs meanwhile, sending whatever the outbox holds, including changes queued after cleanup, which
+   * the next start would otherwise send.
    */
   private async run(automatic: boolean): Promise<void> {
     const cancelled = () => automatic && this.stopped;

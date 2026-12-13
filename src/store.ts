@@ -244,11 +244,9 @@ export class SyncCore<S, M extends Change, V> {
   private draining = false;
   /** Counts sync requests that arrived while one was already running. */
   private requestsWhileBusy = 0;
-  /** Whether one of those requests came from the app rather than from the store itself (see `run`). */
-  private manualWhileBusy = false;
   private retryDelay = MIN_RETRY;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Set by `start`'s cleanup: a request still in flight then schedules no further retry. */
+  /** Set by `start`'s cleanup: no new automatic sync, retry or follow-up starts until `start` runs again. */
   private stopped = false;
   /** The state when there is no shared storage. */
   private memory: SavedState<S, M>;
@@ -535,15 +533,20 @@ export class SyncCore<S, M extends Change, V> {
   // -----------------------------------------------------------------------------------------------------------------
   // Sync
 
-  /** Sends queued changes, then fetches the server state. Safe to call at any time, including after `start`'s cleanup. */
+  /**
+   * Sends queued changes, then fetches the server state. Safe to call at any time, including after `start`'s cleanup.
+   * A call made while a sync is already running is folded into it: that sync's follow-up covers it while the store is
+   * started, and after cleanup no separate attempt is guaranteed.
+   */
   sync(): Promise<void> {
     return this.run(false);
   }
 
   /**
-   * One sync. An automatic one (after a change, a retry, a wake-up or a follow-up) checks after each wait that
-   * `start`'s cleanup hasn't run, so nothing new is sent once the store is stopped; a sync the app asked for runs
-   * regardless.
+   * One sync. An automatic one (after a change, a retry, a wake-up or a follow-up) checks, after waiting for the gate
+   * and again once it holds the send lock, that `start`'s cleanup hasn't run; a sync the app asked for runs regardless.
+   * Entering `drain` is the cancellation point: a drain already sending finishes its remaining requests and the pull
+   * even if cleanup runs meanwhile. Those requests only send changes already queued, which the next start would send.
    */
   private async run(automatic: boolean): Promise<void> {
     const cancelled = () => automatic && this.stopped;
@@ -557,23 +560,17 @@ export class SyncCore<S, M extends Change, V> {
     if (gate.isBlocked()) return;
     if (this.draining) {
       this.requestsWhileBusy += 1;
-      if (!automatic) this.manualWhileBusy = true;
       return;
     }
     this.draining = true;
     const requestsBefore = this.requestsWhileBusy;
-    this.manualWhileBusy = false;
     this.clearRetry();
     let ok: boolean;
     try {
       const drained = await this.withLock(this.sendLock, () =>
         cancelled() ? Promise.resolve(null) : this.drain(),
       );
-      if (drained === null) {
-        // A sync the app asked for meanwhile still runs once this one is out of the way.
-        if (this.takeManualRequest()) void this.run(false);
-        return;
-      }
+      if (drained === null) return;
       ok = drained && !this.pending.length;
     } finally {
       this.draining = false;
@@ -583,18 +580,10 @@ export class SyncCore<S, M extends Change, V> {
       return;
     }
     this.retryDelay = MIN_RETRY;
-    // Changes queued while the pull was in flight are sent straight away, unless `start`'s cleanup has run since and
-    // none of the requests came from the app.
-    const manual = this.takeManualRequest();
-    if (this.stopped && !manual) return;
-    if (this.requestsWhileBusy !== requestsBefore || this.load().outbox.length) void this.run(!manual);
-  }
-
-  /** Whether the app asked for a sync while the current one ran; clears the mark. */
-  private takeManualRequest(): boolean {
-    const manual = this.manualWhileBusy;
-    this.manualWhileBusy = false;
-    return manual;
+    // Requests that arrived while this sync ran, and changes queued while the pull was in flight, are covered by one
+    // follow-up sync, unless `start`'s cleanup has run since.
+    if (this.stopped) return;
+    if (this.requestsWhileBusy !== requestsBefore || this.load().outbox.length) void this.run(true);
   }
 
   /** Sends the outbox oldest first, then pulls; false when something must be retried later. */
@@ -797,7 +786,9 @@ export class SyncCore<S, M extends Change, V> {
 
   /**
    * Syncs now and again whenever the page becomes visible or the device comes back online, and follows changes other
-   * tabs make to the saved state.
+   * tabs make to the saved state. The returned cleanup removes the listeners, cancels any scheduled retry and stops
+   * new automatic syncs and follow-ups until `start` runs again; a drain already sending may still finish, and
+   * explicit `sync` calls keep working.
    */
   start(): () => void {
     this.stopped = false;

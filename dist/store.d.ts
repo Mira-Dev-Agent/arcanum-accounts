@@ -120,11 +120,9 @@ export declare class SyncCore<S, M extends Change, V> {
     private draining;
     /** Counts sync requests that arrived while one was already running. */
     private requestsWhileBusy;
-    /** Whether one of those requests came from the app rather than from the store itself (see `run`). */
-    private manualWhileBusy;
     private retryDelay;
     private retryTimer;
-    /** Set by `start`'s cleanup: a request still in flight then schedules no further retry. */
+    /** Set by `start`'s cleanup: no new automatic sync, retry or follow-up starts until `start` runs again. */
     private stopped;
     /** The state when there is no shared storage. */
     private memory;
@@ -217,16 +215,19 @@ export declare class SyncCore<S, M extends Change, V> {
      * it is now, so a switch another tab already made isn't repeated.
      */
     private switchTo;
-    /** Sends queued changes, then fetches the server state. Safe to call at any time, including after `start`'s cleanup. */
+    /**
+     * Sends queued changes, then fetches the server state. Safe to call at any time, including after `start`'s cleanup.
+     * A call made while a sync is already running is folded into it: that sync's follow-up covers it while the store is
+     * started, and after cleanup no separate attempt is guaranteed.
+     */
     sync(): Promise<void>;
     /**
-     * One sync. An automatic one (after a change, a retry, a wake-up or a follow-up) checks after each wait that
-     * `start`'s cleanup hasn't run, so nothing new is sent once the store is stopped; a sync the app asked for runs
-     * regardless.
+     * One sync. An automatic one (after a change, a retry, a wake-up or a follow-up) checks, after waiting for the gate
+     * and again once it holds the send lock, that `start`'s cleanup hasn't run; a sync the app asked for runs regardless.
+     * Entering `drain` is the cancellation point: a drain already sending finishes its remaining requests and the pull
+     * even if cleanup runs meanwhile. Those requests only send changes already queued, which the next start would send.
      */
     private run;
-    /** Whether the app asked for a sync while the current one ran; clears the mark. */
-    private takeManualRequest;
     /** Sends the outbox oldest first, then pulls; false when something must be retried later. */
     private drain;
     private drainFrom;
@@ -262,7 +263,9 @@ export declare class SyncCore<S, M extends Change, V> {
     wake(): Promise<void>;
     /**
      * Syncs now and again whenever the page becomes visible or the device comes back online, and follows changes other
-     * tabs make to the saved state.
+     * tabs make to the saved state. The returned cleanup removes the listeners, cancels any scheduled retry and stops
+     * new automatic syncs and follow-ups until `start` runs again; a drain already sending may still finish, and
+     * explicit `sync` calls keep working.
      */
     start(): () => void;
 }

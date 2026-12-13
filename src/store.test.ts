@@ -283,6 +283,49 @@ describe("SyncCore", () => {
     }
   });
 
+  it("starts no follow-up sync once stopped, even after a request that succeeds after cleanup", async () => {
+    vi.stubGlobal("document", {
+      visibilityState: "visible",
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    });
+    vi.stubGlobal("addEventListener", () => undefined);
+    vi.stubGlobal("removeEventListener", () => undefined);
+    try {
+      const worker = server();
+      let hold = false;
+      let release: () => void = () => undefined;
+      let calls = 0;
+      const fetchImpl: typeof fetch = (input, init) => {
+        calls++;
+        if (!hold) return worker.fetchImpl(input, init);
+        return new Promise<Response>((resolve) => {
+          release = () => void worker.fetchImpl(input, init).then(resolve);
+        });
+      };
+      const book = notebook(fetchImpl);
+      const stop = book.start();
+      // The first sync adopts the account (a 409, then a pull under it) before anything is held.
+      await vi.waitFor(() => {
+        expect(worker.requests.filter((r) => r.headers["x-sync-scope"] === "owner")).toHaveLength(1);
+      });
+      hold = true;
+      const before = calls;
+      void book.sync();
+      await vi.waitFor(() => {
+        expect(calls).toBe(before + 1);
+      });
+      // A second request while the first is in flight would normally be served right after it.
+      void book.sync();
+      stop();
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(calls).toBe(before + 1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps a change that couldn't be saved and saves it on the next attempt", async () => {
     const worker = server();
     const storage = memoryStorage();
@@ -373,9 +416,12 @@ describe("SyncCore", () => {
       ...spec,
       compactOutbox: (outbox) => spec.compact(outbox),
     };
-    function heldBook(withSpec: SyncSpec<Notes, SetNote, View>, fetchImpl: typeof fetch) {
+    function heldBook(
+      withSpec: SyncSpec<Notes, SetNote, View>,
+      fetchImpl: typeof fetch,
+      storage = memoryStorage(),
+    ) {
       const gate = { blocked: true, listeners: new Set<() => void>() };
-      const storage = memoryStorage();
       const book = new Notebook(withSpec, {
         fetch: fetchImpl,
         storage,
@@ -434,6 +480,24 @@ describe("SyncCore", () => {
       expect([...sent].sort()).toEqual(queued.map((m) => m.id).sort());
       expect(book.getView()).toEqual({ a: "3", b: "3", c: "1" });
       expect(outbox()).toHaveLength(0);
+    });
+
+    it("doesn't combine an outbox kept in sessionStorage, which a duplicated tab may hold a copy of", async () => {
+      const worker = server();
+      const storage = memoryStorage();
+      vi.stubGlobal("sessionStorage", storage);
+      try {
+        const { book, outbox } = heldBook(combining, worker.fetchImpl, storage);
+        for (const text of ["1", "2", "3", "4", "5"]) book.set("a", text);
+        await book.sync();
+        // Every change keeps its own id, so the server can skip one that another copy already sent.
+        const first = ids - 4;
+        expect(outbox().map((m) => `${m.id}:${m.text}`)).toEqual(
+          [0, 1, 2, 3, 4].map((i) => `m-${String(first + i)}:${String(i + 1)}`),
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
 
     it("combines only changes made on the same day and drops expired ones first", async () => {

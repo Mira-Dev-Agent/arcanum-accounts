@@ -140,6 +140,12 @@ export declare class SyncCore<S, M extends Change, V> {
     private readonly withLock;
     private readonly timeoutMs;
     private readonly outboxCap;
+    /**
+     * False when the outbox may have independent copies (`isSessionStorage`). Combining then stays off: both copies
+     * may still send a change one of them already sent, and only an unchanged id lets the server skip the repeat,
+     * while a combined change carries a fresh id the server has never seen.
+     */
+    private readonly combinesOutbox;
     private readonly refusalOf;
     private readonly gate;
     private readonly connection;
@@ -174,9 +180,9 @@ export declare class SyncCore<S, M extends Change, V> {
      * - Expired changes are dropped first, as a drain would drop them, so none is carried into a combined change.
      * - Only changes made on the same (UTC) day are combined, so a combined change, which expires 30 days after its
      *   latest part, sends no part more than a day past that part's own expiry.
-     * - A combined change that isn't one of the input changes gets a fresh id. Another copy of the outbox (a tab that
-     *   inherited session storage) may still send an input change under its own id; the server then skips that id but
-     *   still applies the combined payload, instead of skipping a payload that reused the id with more in it.
+     * - A combined change that isn't one of the input changes gets a fresh id, so the server never skips a payload
+     *   that reused an id with more in it.
+     * - Nothing is combined while the outbox may have copies (`combinesOutbox`).
      */
     private capOutbox;
     private empty;

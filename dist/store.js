@@ -19,7 +19,8 @@
  * sync, retry or wake tries again; it is sent once it is saved. Accepted changes are compacted (`SyncSpec.compact`),
  * so the list stays bounded. The outbox grows only while nothing can be sent (offline, an expired sign-in, a closed
  * gate); an app that supplies `SyncSpec.compactOutbox` has it combined whenever it passes `OUTBOX_CAP`, leaving the
- * oldest change (the one a send may have in flight) untouched. A change the server rejects as malformed (400, 413, 422) is dropped; any other failure
+ * oldest change (the one a send may have in flight) untouched, except in sessionStorage, where a duplicated tab may
+ * hold a copy of the outbox. A change the server rejects as malformed (400, 413, 422) is dropped; any other failure
  * leaves it queued and retries with a growing delay. Once the outbox is empty the store fetches the server state,
  * which also brings in other devices' changes.
  *
@@ -101,6 +102,18 @@ export function defaultStorage() {
         return null;
     }
 }
+/**
+ * Whether `storage` is this browser's sessionStorage. A duplicated tab starts with a copy of the original tab's
+ * sessionStorage, so an outbox kept there may exist twice.
+ */
+function isSessionStorage(storage) {
+    try {
+        return storage !== null && typeof sessionStorage !== "undefined" && storage === sessionStorage;
+    }
+    catch {
+        return false;
+    }
+}
 export class SyncCore {
     spec;
     draining = false;
@@ -131,6 +144,12 @@ export class SyncCore {
     withLock;
     timeoutMs;
     outboxCap;
+    /**
+     * False when the outbox may have independent copies (`isSessionStorage`). Combining then stays off: both copies
+     * may still send a change one of them already sent, and only an unchanged id lets the server skip the repeat,
+     * while a combined change carries a fresh id the server has never seen.
+     */
+    combinesOutbox;
     refusalOf;
     gate;
     connection;
@@ -143,6 +162,7 @@ export class SyncCore {
         this.fetchImpl = options.fetch ?? ((...args) => fetch(...args));
         this.onUpdateRequired = options.onUpdateRequired;
         this.storage = options.storage === undefined ? defaultStorage() : options.storage;
+        this.combinesOutbox = !isSessionStorage(this.storage);
         this.newId = options.newId ?? (() => crypto.randomUUID());
         this.withLock = options.withLock ?? webLock;
         this.refusalOf = options.refusalOf ?? defaultRefusal;
@@ -214,12 +234,12 @@ export class SyncCore {
      * - Expired changes are dropped first, as a drain would drop them, so none is carried into a combined change.
      * - Only changes made on the same (UTC) day are combined, so a combined change, which expires 30 days after its
      *   latest part, sends no part more than a day past that part's own expiry.
-     * - A combined change that isn't one of the input changes gets a fresh id. Another copy of the outbox (a tab that
-     *   inherited session storage) may still send an input change under its own id; the server then skips that id but
-     *   still applies the combined payload, instead of skipping a payload that reused the id with more in it.
+     * - A combined change that isn't one of the input changes gets a fresh id, so the server never skips a payload
+     *   that reused an id with more in it.
+     * - Nothing is combined while the outbox may have copies (`combinesOutbox`).
      */
     capOutbox(outbox) {
-        if (!this.spec.compactOutbox || outbox.length <= this.outboxCap)
+        if (!this.spec.compactOutbox || !this.combinesOutbox || outbox.length <= this.outboxCap)
             return outbox;
         const combine = (run) => this.spec.compactOutbox?.(run) ?? [...run];
         const [head, ...rest] = outbox;
@@ -407,7 +427,9 @@ export class SyncCore {
             return;
         }
         this.retryDelay = MIN_RETRY;
-        // Changes queued while the pull was in flight are sent straight away.
+        // Changes queued while the pull was in flight are sent straight away, unless `start`'s cleanup has run since.
+        if (this.stopped)
+            return;
         if (this.requestsWhileBusy !== requestsBefore || this.load().outbox.length)
             void this.sync();
     }

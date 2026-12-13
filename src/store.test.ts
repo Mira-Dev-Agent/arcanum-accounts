@@ -315,12 +315,58 @@ describe("SyncCore", () => {
       await vi.waitFor(() => {
         expect(calls).toBe(before + 1);
       });
-      // A second request while the first is in flight would normally be served right after it.
-      void book.sync();
+      // A change made while the pull is in flight would normally be sent right after it.
+      book.set("a", "late");
+      await new Promise((resolve) => setTimeout(resolve, 10));
       stop();
       release();
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(calls).toBe(before + 1);
+      // A sync the app asks for still runs.
+      hold = false;
+      await book.sync();
+      expect(calls).toBeGreaterThan(before + 1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("sends nothing for an automatic sync that was waiting on the gate when cleanup ran", async () => {
+    vi.stubGlobal("document", {
+      visibilityState: "visible",
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    });
+    vi.stubGlobal("addEventListener", () => undefined);
+    vi.stubGlobal("removeEventListener", () => undefined);
+    try {
+      const worker = server();
+      let calls = 0;
+      let open: () => void = () => undefined;
+      const ready = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const book = notebook(
+        (input, init) => {
+          calls++;
+          return worker.fetchImpl(input, init);
+        },
+        {
+          gate: () => ({
+            ready: () => ready,
+            isBlocked: () => false,
+            subscribe: () => () => undefined,
+            stamp: () => 0,
+            reportDenied: () => undefined,
+            confirmAuthorised: () => undefined,
+          }),
+        },
+      );
+      const stop = book.start();
+      stop();
+      open();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(calls).toBe(0);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -420,6 +466,8 @@ describe("SyncCore", () => {
       withSpec: SyncSpec<Notes, SetNote, View>,
       fetchImpl: typeof fetch,
       storage = memoryStorage(),
+      // The test storage stands for one shared record, as localStorage under Web Locks is.
+      extra: Partial<SyncOptions> = { outboxIsOnlyCopy: true },
     ) {
       const gate = { blocked: true, listeners: new Set<() => void>() };
       const book = new Notebook(withSpec, {
@@ -440,6 +488,7 @@ describe("SyncCore", () => {
           reportDenied: () => undefined,
           confirmAuthorised: () => undefined,
         }),
+        ...extra,
       });
       const outbox = () =>
         (JSON.parse(storage.data.get("test:sync") ?? "{}") as { outbox: SetNote[] }).outbox;
@@ -482,22 +531,34 @@ describe("SyncCore", () => {
       expect(outbox()).toHaveLength(0);
     });
 
+    function expectUncombined(outbox: () => SetNote[]) {
+      // Every change keeps its own id, so the server can skip one that another copy already sent.
+      const first = ids - 4;
+      expect(outbox().map((m) => `${m.id}:${m.text}`)).toEqual(
+        [0, 1, 2, 3, 4].map((i) => `m-${String(first + i)}:${String(i + 1)}`),
+      );
+    }
+
     it("doesn't combine an outbox kept in sessionStorage, which a duplicated tab may hold a copy of", async () => {
       const worker = server();
       const storage = memoryStorage();
       vi.stubGlobal("sessionStorage", storage);
       try {
-        const { book, outbox } = heldBook(combining, worker.fetchImpl, storage);
+        const { book, outbox } = heldBook(combining, worker.fetchImpl, storage, {});
         for (const text of ["1", "2", "3", "4", "5"]) book.set("a", text);
         await book.sync();
-        // Every change keeps its own id, so the server can skip one that another copy already sent.
-        const first = ids - 4;
-        expect(outbox().map((m) => `${m.id}:${m.text}`)).toEqual(
-          [0, 1, 2, 3, 4].map((i) => `m-${String(first + i)}:${String(i + 1)}`),
-        );
+        expectUncombined(outbox);
       } finally {
         vi.unstubAllGlobals();
       }
+    });
+
+    it("doesn't combine an outbox in custom storage unless told it holds the only copy", async () => {
+      const worker = server();
+      const { book, outbox } = heldBook(combining, worker.fetchImpl, memoryStorage(), {});
+      for (const text of ["1", "2", "3", "4", "5"]) book.set("a", text);
+      await book.sync();
+      expectUncombined(outbox);
     });
 
     it("combines only changes made on the same day and drops expired ones first", async () => {

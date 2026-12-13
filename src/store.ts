@@ -19,8 +19,8 @@
  * sync, retry or wake tries again; it is sent once it is saved. Accepted changes are compacted (`SyncSpec.compact`),
  * so the list stays bounded. The outbox grows only while nothing can be sent (offline, an expired sign-in, a closed
  * gate); an app that supplies `SyncSpec.compactOutbox` has it combined whenever it passes `OUTBOX_CAP`, leaving the
- * oldest change (the one a send may have in flight) untouched, except in sessionStorage, where a duplicated tab may
- * hold a copy of the outbox. A change the server rejects as malformed (400, 413, 422) is dropped; any other failure
+ * oldest change (the one a send may have in flight) untouched, but only while the outbox can have no other copy
+ * (`holdsOnlyCopy`). A change the server rejects as malformed (400, 413, 422) is dropped; any other failure
  * leaves it queued and retries with a growing delay. Once the outbox is empty the store fetches the server state,
  * which also brings in other devices' changes.
  *
@@ -127,6 +127,11 @@ export interface SyncOptions {
   timeoutMs?: number;
   /** Outbox length past which `SyncSpec.compactOutbox` combines it; `OUTBOX_CAP` by default. */
   outboxCap?: number;
+  /**
+   * Set only when `storage` holds the only copy of the outbox, so unsent changes may be combined. By default this is
+   * true for memory and for localStorage under Web Locks, and false for any other storage (`holdsOnlyCopy`).
+   */
+  outboxIsOnlyCopy?: boolean;
   /** Called when the Worker refuses this app version as too old (426), once no change exists only in this page. */
   onUpdateRequired: () => void;
   /** Classifies refusals; by default a redirect or 401 is an expired session and nothing else is a refusal. */
@@ -221,12 +226,15 @@ export function defaultStorage(): Storage | null {
 }
 
 /**
- * Whether `storage` is this browser's sessionStorage. A duplicated tab starts with a copy of the original tab's
- * sessionStorage, so an outbox kept there may exist twice.
+ * Whether an outbox kept in `storage` is known to be the only copy: memory (null) belongs to one store, and
+ * localStorage is one record that Web Locks serialize across tabs. Anything else may be copied: a duplicated tab
+ * starts with a copy of sessionStorage, and a custom adapter's backing store is unknown.
  */
-function isSessionStorage(storage: KeyValueStorage | null): boolean {
+function holdsOnlyCopy(storage: KeyValueStorage | null): boolean {
+  if (storage === null) return true;
   try {
-    return storage !== null && typeof sessionStorage !== "undefined" && storage === sessionStorage;
+    const locks = typeof navigator !== "undefined" && "locks" in navigator;
+    return locks && typeof localStorage !== "undefined" && storage === localStorage;
   } catch {
     return false;
   }
@@ -236,6 +244,8 @@ export class SyncCore<S, M extends Change, V> {
   private draining = false;
   /** Counts sync requests that arrived while one was already running. */
   private requestsWhileBusy = 0;
+  /** Whether one of those requests came from the app rather than from the store itself (see `run`). */
+  private manualWhileBusy = false;
   private retryDelay = MIN_RETRY;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   /** Set by `start`'s cleanup: a request still in flight then schedules no further retry. */
@@ -262,9 +272,9 @@ export class SyncCore<S, M extends Change, V> {
   private readonly timeoutMs: number;
   private readonly outboxCap: number;
   /**
-   * False when the outbox may have independent copies (`isSessionStorage`). Combining then stays off: both copies
-   * may still send a change one of them already sent, and only an unchanged id lets the server skip the repeat,
-   * while a combined change carries a fresh id the server has never seen.
+   * False when the outbox may have independent copies (`holdsOnlyCopy`, `SyncOptions.outboxIsOnlyCopy`). Combining
+   * then stays off: both copies may still send a change one of them already sent, and only an unchanged id lets the
+   * server skip the repeat, while a combined change carries a fresh id the server has never seen.
    */
   private readonly combinesOutbox: boolean;
   private readonly refusalOf: (response: Response) => Promise<Refusal>;
@@ -282,7 +292,7 @@ export class SyncCore<S, M extends Change, V> {
     this.fetchImpl = options.fetch ?? ((...args) => fetch(...args));
     this.onUpdateRequired = options.onUpdateRequired;
     this.storage = options.storage === undefined ? defaultStorage() : options.storage;
-    this.combinesOutbox = !isSessionStorage(this.storage);
+    this.combinesOutbox = options.outboxIsOnlyCopy ?? holdsOnlyCopy(this.storage);
     this.newId = options.newId ?? (() => crypto.randomUUID());
     this.withLock = options.withLock ?? webLock;
     this.refusalOf = options.refusalOf ?? defaultRefusal;
@@ -330,7 +340,7 @@ export class SyncCore<S, M extends Change, V> {
     const now = Date.now();
     this.pending.push(...changes.map((m) => ({ ...m, at: m.at ?? now })));
     this.refresh();
-    void this.savePending().then(() => this.sync());
+    void this.savePending().then(() => this.run(true));
   }
 
   /**
@@ -525,25 +535,46 @@ export class SyncCore<S, M extends Change, V> {
   // -----------------------------------------------------------------------------------------------------------------
   // Sync
 
-  /** Sends queued changes, then fetches the server state. Safe to call at any time. */
-  async sync(): Promise<void> {
+  /** Sends queued changes, then fetches the server state. Safe to call at any time, including after `start`'s cleanup. */
+  sync(): Promise<void> {
+    return this.run(false);
+  }
+
+  /**
+   * One sync. An automatic one (after a change, a retry, a wake-up or a follow-up) checks after each wait that
+   * `start`'s cleanup hasn't run, so nothing new is sent once the store is stopped; a sync the app asked for runs
+   * regardless.
+   */
+  private async run(automatic: boolean): Promise<void> {
+    const cancelled = () => automatic && this.stopped;
     // Changes a failed save left pending are saved first, whatever the network is doing, even while an earlier sync
     // is still waiting on a request.
     await this.savePending();
     const gate = this.gate();
     await gate.ready();
+    if (cancelled()) return;
     // Paused by the app's gate: nothing is sent and no retry is scheduled; `start` syncs again once it clears.
     if (gate.isBlocked()) return;
     if (this.draining) {
       this.requestsWhileBusy += 1;
+      if (!automatic) this.manualWhileBusy = true;
       return;
     }
     this.draining = true;
     const requestsBefore = this.requestsWhileBusy;
+    this.manualWhileBusy = false;
     this.clearRetry();
     let ok: boolean;
     try {
-      ok = (await this.withLock(this.sendLock, () => this.drain())) && !this.pending.length;
+      const drained = await this.withLock(this.sendLock, () =>
+        cancelled() ? Promise.resolve(null) : this.drain(),
+      );
+      if (drained === null) {
+        // A sync the app asked for meanwhile still runs once this one is out of the way.
+        if (this.takeManualRequest()) void this.run(false);
+        return;
+      }
+      ok = drained && !this.pending.length;
     } finally {
       this.draining = false;
     }
@@ -552,9 +583,18 @@ export class SyncCore<S, M extends Change, V> {
       return;
     }
     this.retryDelay = MIN_RETRY;
-    // Changes queued while the pull was in flight are sent straight away, unless `start`'s cleanup has run since.
-    if (this.stopped) return;
-    if (this.requestsWhileBusy !== requestsBefore || this.load().outbox.length) void this.sync();
+    // Changes queued while the pull was in flight are sent straight away, unless `start`'s cleanup has run since and
+    // none of the requests came from the app.
+    const manual = this.takeManualRequest();
+    if (this.stopped && !manual) return;
+    if (this.requestsWhileBusy !== requestsBefore || this.load().outbox.length) void this.run(!manual);
+  }
+
+  /** Whether the app asked for a sync while the current one ran; clears the mark. */
+  private takeManualRequest(): boolean {
+    const manual = this.manualWhileBusy;
+    this.manualWhileBusy = false;
+    return manual;
   }
 
   /** Sends the outbox oldest first, then pulls; false when something must be retried later. */
@@ -737,7 +777,7 @@ export class SyncCore<S, M extends Change, V> {
   private scheduleRetry(): void {
     this.clearRetry();
     if (this.stopped) return;
-    this.retryTimer = setTimeout(() => void this.sync(), this.retryDelay);
+    this.retryTimer = setTimeout(() => void this.run(true), this.retryDelay);
     this.retryDelay = Math.min(this.retryDelay * 2, MAX_RETRY);
   }
 
@@ -764,7 +804,7 @@ export class SyncCore<S, M extends Change, V> {
     const wake = () => {
       if (document.visibilityState === "visible") {
         this.retryDelay = MIN_RETRY;
-        void this.sync();
+        void this.run(true);
       }
     };
     const onStorage = (e: StorageEvent) => {
@@ -777,7 +817,7 @@ export class SyncCore<S, M extends Change, V> {
       const blocked = gate.isBlocked();
       if (wasBlocked && !blocked) {
         this.retryDelay = MIN_RETRY;
-        void this.sync();
+        void this.run(true);
       }
       wasBlocked = blocked;
     };
@@ -785,7 +825,7 @@ export class SyncCore<S, M extends Change, V> {
     document.addEventListener("visibilitychange", wake);
     addEventListener("online", wake);
     addEventListener("storage", onStorage);
-    void this.sync();
+    void this.run(true);
     return () => {
       document.removeEventListener("visibilitychange", wake);
       removeEventListener("online", wake);

@@ -78,6 +78,11 @@ export interface SyncOptions {
     timeoutMs?: number;
     /** Outbox length past which `SyncSpec.compactOutbox` combines it; `OUTBOX_CAP` by default. */
     outboxCap?: number;
+    /**
+     * Set only when `storage` holds the only copy of the outbox, so unsent changes may be combined. By default this is
+     * true for memory and for localStorage under Web Locks, and false for any other storage (`holdsOnlyCopy`).
+     */
+    outboxIsOnlyCopy?: boolean;
     /** Called when the Worker refuses this app version as too old (426), once no change exists only in this page. */
     onUpdateRequired: () => void;
     /** Classifies refusals; by default a redirect or 401 is an expired session and nothing else is a refusal. */
@@ -115,6 +120,8 @@ export declare class SyncCore<S, M extends Change, V> {
     private draining;
     /** Counts sync requests that arrived while one was already running. */
     private requestsWhileBusy;
+    /** Whether one of those requests came from the app rather than from the store itself (see `run`). */
+    private manualWhileBusy;
     private retryDelay;
     private retryTimer;
     /** Set by `start`'s cleanup: a request still in flight then schedules no further retry. */
@@ -141,9 +148,9 @@ export declare class SyncCore<S, M extends Change, V> {
     private readonly timeoutMs;
     private readonly outboxCap;
     /**
-     * False when the outbox may have independent copies (`isSessionStorage`). Combining then stays off: both copies
-     * may still send a change one of them already sent, and only an unchanged id lets the server skip the repeat,
-     * while a combined change carries a fresh id the server has never seen.
+     * False when the outbox may have independent copies (`holdsOnlyCopy`, `SyncOptions.outboxIsOnlyCopy`). Combining
+     * then stays off: both copies may still send a change one of them already sent, and only an unchanged id lets the
+     * server skip the repeat, while a combined change carries a fresh id the server has never seen.
      */
     private readonly combinesOutbox;
     private readonly refusalOf;
@@ -210,8 +217,16 @@ export declare class SyncCore<S, M extends Change, V> {
      * it is now, so a switch another tab already made isn't repeated.
      */
     private switchTo;
-    /** Sends queued changes, then fetches the server state. Safe to call at any time. */
+    /** Sends queued changes, then fetches the server state. Safe to call at any time, including after `start`'s cleanup. */
     sync(): Promise<void>;
+    /**
+     * One sync. An automatic one (after a change, a retry, a wake-up or a follow-up) checks after each wait that
+     * `start`'s cleanup hasn't run, so nothing new is sent once the store is stopped; a sync the app asked for runs
+     * regardless.
+     */
+    private run;
+    /** Whether the app asked for a sync while the current one ran; clears the mark. */
+    private takeManualRequest;
     /** Sends the outbox oldest first, then pulls; false when something must be retried later. */
     private drain;
     private drainFrom;
